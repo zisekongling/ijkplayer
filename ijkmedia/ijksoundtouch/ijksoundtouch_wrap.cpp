@@ -51,6 +51,12 @@ int ijk_soundtouch_translate(void *handle, int16_t *data, float speed, float pit
     return st->receiveSamples(data, capacity_frames) * frame_bytes;
 }
 
+void ijk_soundtouch_clear(void *handle)
+{
+    if (handle)
+        static_cast<soundtouch::SoundTouch *>(handle)->clear();
+}
+
 void ijk_soundtouch_destroy(void *handle)
 {
     delete static_cast<soundtouch::SoundTouch *>(handle);

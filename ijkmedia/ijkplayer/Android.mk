@@ -26,7 +26,10 @@ include $(CLEAR_VARS)
 ifeq ($(TARGET_ARCH_ABI),armeabi-v7a)
 LOCAL_CFLAGS += -mfloat-abi=soft
 endif
-LOCAL_CONLYFLAGS += -std=c99
+# FFplay deliberately uses NaN for stale/missing PTS. APP_CFLAGS enables
+# fast-math for the general build; the decoder/renderer libraries keep it,
+# but the C playback controller must not assume every clock is finite.
+LOCAL_CONLYFLAGS += -std=c99 -fno-finite-math-only
 ifneq ($(filter android-3 android-4 android-5 android-8,$(APP_PLATFORM)),)
 LOCAL_CFLAGS += -DIJK_ANDROID_LEGACY_SURFACE=1
 ifneq ($(IJK_ANDROID_MONOLITHIC),1)

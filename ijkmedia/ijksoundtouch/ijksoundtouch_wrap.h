@@ -32,6 +32,20 @@ void *ijk_soundtouch_create(void);
 int ijk_soundtouch_translate(void *handle, int16_t *data, float speed, float pitch,
                              int input_frames, int output_capacity_bytes,
                              int channels, int sample_rate);
+/* Only the audio consumer may update these fields or clear the FIFO. */
+typedef struct IJKSoundTouchEpoch {
+    int serial;
+    int active;
+} IJKSoundTouchEpoch;
+void ijk_soundtouch_clear(void *handle);
+static inline void ijk_soundtouch_begin_block(void *handle, IJKSoundTouchEpoch *epoch,
+                                              int serial, int active)
+{
+    if (epoch->active && (epoch->serial != serial || !active))
+        ijk_soundtouch_clear(handle);
+    epoch->serial = serial;
+    epoch->active = active;
+}
 void ijk_soundtouch_destroy(void *handle);
 
 #ifdef __cplusplus

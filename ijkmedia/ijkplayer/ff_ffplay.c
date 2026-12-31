@@ -1237,6 +1237,15 @@ static void video_display2(FFPlayer *ffp)
         video_image_display2(ffp);
 }
 
+static inline double clock_value_at(Clock *c, double now)
+{
+    if (*c->queue_serial != c->serial)
+        return NAN;
+    if (c->paused)
+        return c->pts;
+    return c->pts_drift + now - (now - c->last_updated) * (1.0 - c->speed);
+}
+
 static double get_clock(Clock *c)
 {
     if (*c->queue_serial != c->serial)
@@ -1351,19 +1360,25 @@ static void stream_seek(VideoState *is, int64_t pos, int64_t rel, int seek_by_by
 static void stream_toggle_pause_l(FFPlayer *ffp, int pause_on)
 {
     VideoState *is = ffp->is;
-    if (is->paused && !pause_on) {
-        is->frame_timer += av_gettime_relative() / 1000000.0 - is->vidclk.last_updated;
-
-#ifdef FFP_MERGE
-        if (is->read_pause_return != AVERROR(ENOSYS)) {
-            is->vidclk.paused = 0;
+    if (!!is->paused != !!pause_on) {
+        const double now = av_gettime_relative() / 1000000.0;
+        if (pause_on) {
+            is->pause_started_at = now;
+            is->pause_video_serial = is->videoq.serial;
+        } else if (is->pause_video_serial == is->videoq.serial) {
+            is->frame_timer += FFMAX(0.0, now - is->pause_started_at);
+        } else {
+            /* A seek during the pause replaced the video timeline. */
+            is->frame_timer = now;
         }
-#endif
-        set_clock(&is->vidclk, get_clock(&is->vidclk), is->vidclk.serial);
-        set_clock(&is->audclk, get_clock(&is->audclk), is->audclk.serial);
-    } else {
+        /* Snapshot the running clocks BEFORE setting paused; otherwise
+         * pause jumps backwards to the last callback/presentation timestamp.
+         * On resume, anchor the frozen value without advancing media time. */
+        set_clock_at(&is->vidclk, clock_value_at(&is->vidclk, now), is->vidclk.serial, now);
+        if (!(is->step && (is->pause_req || is->buffering_on)))
+            set_clock_at(&is->audclk, clock_value_at(&is->audclk, now), is->audclk.serial, now);
+        set_clock_at(&is->extclk, clock_value_at(&is->extclk, now), is->extclk.serial, now);
     }
-    set_clock(&is->extclk, get_clock(&is->extclk), is->extclk.serial);
     if (is->step && (is->pause_req || is->buffering_on)) {
         is->paused = is->vidclk.paused = is->extclk.paused = pause_on;
     } else {
@@ -1386,10 +1401,6 @@ static void stream_update_pause_l(FFPlayer *ffp)
 static void toggle_pause_l(FFPlayer *ffp, int pause_on)
 {
     VideoState *is = ffp->is;
-    if (is->pause_req && !pause_on) {
-        set_clock(&is->vidclk, get_clock(&is->vidclk), is->vidclk.serial);
-        set_clock(&is->audclk, get_clock(&is->audclk), is->audclk.serial);
-    }
     is->pause_req = pause_on;
     ffp->auto_resume = !pause_on;
     stream_update_pause_l(ffp);
@@ -2797,6 +2808,7 @@ static int audio_decode_frame(FFPlayer *ffp)
     Frame *af;
 #if defined(__ANDROID__)
     int translate_time = 1;
+    int stretch_capacity = 0;
 #endif
 
     if (is->paused || is->step || is->audio_video_stall)
@@ -2884,6 +2896,19 @@ reload:
         is->audio_src.fmt = af->frame->format;
     }
 
+#if defined(__ANDROID__)
+    const float block_rate = ffp->pf_playback_rate;
+    /* With an already matching S16 sink there is intentionally no resampler.
+     * Playback speed still applies, but only to a known interleaved PCM format. */
+    const int direct_s16 = !is->swr_ctx && af->frame->format == AV_SAMPLE_FMT_S16 &&
+            is->audio_tgt.fmt == AV_SAMPLE_FMT_S16 && dec_channel_layout == is->audio_tgt.channel_layout &&
+            af->frame->sample_rate == is->audio_tgt.freq && af->frame->channels == is->audio_tgt.channels;
+    const int stretch = (is->swr_ctx || direct_s16) && ffp->soundtouch_enable && block_rate != 1.0f && !is->abort_request;
+    /* Discard buffered samples only on a discontinuity or when the existing
+     * direct path is used. Never flush old PCM into the new seek position.
+     * Fine rate adjustments on the same timeline keep their overlap history. */
+    ijk_soundtouch_begin_block(is->handle, &is->soundtouch_epoch, af->serial, stretch);
+#endif
     if (is->swr_ctx) {
         const uint8_t **in = (const uint8_t **)af->frame->extended_data;
         uint8_t **out = &is->audio_buf1;
@@ -2919,33 +2944,44 @@ reload:
         int bytes_per_sample = av_get_bytes_per_sample(is->audio_tgt.fmt);
         resampled_data_size = len2 * is->audio_tgt.channels * bytes_per_sample;
 #if defined(__ANDROID__)
-        if (ffp->soundtouch_enable && ffp->pf_playback_rate != 1.0f && !is->abort_request) {
-            if (out_size > INT_MAX / translate_time || bytes_per_sample != sizeof(int16_t))
-                return AVERROR(EINVAL);
-            av_fast_malloc(&is->audio_new_buf, &is->audio_new_buf_size, (size_t)out_size * translate_time);
-            if (!is->audio_new_buf)
-                return AVERROR(ENOMEM);
-            memcpy(is->audio_new_buf, is->audio_buf1, resampled_data_size);
-
-            int ret_len = ijk_soundtouch_translate(is->handle, is->audio_new_buf,
-                    ffp->pf_playback_rate, 1.0f / ffp->pf_playback_rate,
-                    len2, FFMIN(is->audio_new_buf_size, INT_MAX),
-                    is->audio_tgt.channels, is->audio_tgt.freq);
-            if (ret_len < 0)
-                return ret_len;
-            if (ret_len > 0) {
-                is->audio_buf = (uint8_t*)is->audio_new_buf;
-                resampled_data_size = ret_len;
-            } else {
-                translate_time++;
-                goto reload;
-            }
-        }
+        stretch_capacity = out_size;
 #endif
     } else {
         is->audio_buf = af->frame->data[0];
         resampled_data_size = data_size;
+#if defined(__ANDROID__)
+        if (stretch) {
+            if (af->frame->nb_samples > INT_MAX - 256)
+                return AVERROR(EINVAL);
+            stretch_capacity = av_samples_get_buffer_size(NULL, is->audio_tgt.channels,
+                af->frame->nb_samples + 256, AV_SAMPLE_FMT_S16, 0);
+        }
+#endif
     }
+
+#if defined(__ANDROID__)
+    if (stretch) {
+        if (stretch_capacity <= 0 || stretch_capacity > INT_MAX / translate_time ||
+            resampled_data_size < 0 || resampled_data_size > stretch_capacity ||
+            is->audio_tgt.fmt != AV_SAMPLE_FMT_S16 || is->audio_tgt.channels < 1 ||
+            is->audio_tgt.channels > INT_MAX / (int)sizeof(int16_t))
+            return AVERROR(EINVAL);
+        const int frame_bytes = is->audio_tgt.channels * (int)sizeof(int16_t);
+        av_fast_malloc(&is->audio_new_buf, &is->audio_new_buf_size, (size_t)stretch_capacity * translate_time);
+        if (!is->audio_new_buf) return AVERROR(ENOMEM);
+        memcpy(is->audio_new_buf, is->audio_buf, resampled_data_size);
+        int ret_len = ijk_soundtouch_translate(is->handle, is->audio_new_buf,
+                block_rate, 1.0f / block_rate, resampled_data_size / frame_bytes,
+                FFMIN(is->audio_new_buf_size, INT_MAX), is->audio_tgt.channels, is->audio_tgt.freq);
+        if (ret_len < 0) return ret_len;
+        if (!ret_len) {
+            translate_time++;
+            goto reload;
+        }
+        is->audio_buf = (uint8_t*)is->audio_new_buf;
+        resampled_data_size = ret_len;
+    }
+#endif
 
     audio_clock0 = is->audio_clock;
     /* update the audio clock with the pts */
