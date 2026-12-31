@@ -31,6 +31,7 @@
 #include "ijkplayer/ff_ffpipenode.h"
 #include "ijkplayer/ff_ffplay.h"
 #include "ijkplayer/ff_ffplay_debug.h"
+#include "avc_resolution_probe.h"
 #include "h264_nal.h"
 #include "hevc_nal.h"
 #include "mpeg4_esds.h"
@@ -73,8 +74,7 @@ typedef struct IJKFF_Pipenode_Opaque {
     SDL_AMediaCodec          *acodec;
     SDL_AMediaFormat         *output_aformat;
     char                      acodec_name[128];
-    int                       frame_width;
-    int                       frame_height;
+    IJKFrameGeometry          geometry;
     int                       frame_rotate_degrees;
 
     AVCodecContext           *avctx; // not own
@@ -163,13 +163,7 @@ static SDL_AMediaCodec *create_codec_l(JNIEnv *env, IJKFF_Pipenode *node)
         }
     }
 
-    if (opaque->frame_rotate_degrees == 90 || opaque->frame_rotate_degrees == 270) {
-        opaque->frame_width  = opaque->codecpar->height;
-        opaque->frame_height = opaque->codecpar->width;
-    } else {
-        opaque->frame_width  = opaque->codecpar->width;
-        opaque->frame_height = opaque->codecpar->height;
-    }
+    opaque->geometry = ijk_frame_geometry(opaque->codecpar, opaque->frame_rotate_degrees);
 
     return acodec;
 }
@@ -384,13 +378,7 @@ static int configure_codec_l(JNIEnv *env, IJKFF_Pipenode *node, jobject new_surf
         ALOGD("using buffered output for %s", mcc->codec_name);
     }
 
-    if (opaque->frame_rotate_degrees == 90 || opaque->frame_rotate_degrees == 270) {
-        opaque->frame_width  = opaque->codecpar->height;
-        opaque->frame_height = opaque->codecpar->width;
-    } else {
-        opaque->frame_width  = opaque->codecpar->width;
-        opaque->frame_height = opaque->codecpar->height;
-    }
+    opaque->geometry = ijk_frame_geometry(opaque->codecpar, opaque->frame_rotate_degrees);
     amc_ret = SDL_AMediaCodec_configure_surface(env, opaque->acodec, opaque->input_aformat, opaque->jsurface, NULL, 0);
     if (amc_ret != SDL_AMEDIA_OK) {
         ALOGE("%s:configure_surface: failed\n", __func__);
@@ -440,10 +428,10 @@ static int amc_fill_frame(
     if (!frame->opaque)
         goto fail;
 
-    frame->width  = opaque->frame_width;
-    frame->height = opaque->frame_height;
+    frame->width  = opaque->geometry.width;
+    frame->height = opaque->geometry.height;
     frame->format = IJK_AV_PIX_FMT__ANDROID_MEDIACODEC;
-    frame->sample_aspect_ratio = opaque->codecpar->sample_aspect_ratio;
+    frame->sample_aspect_ratio = opaque->geometry.sar;
     frame->pts    = av_rescale_q(buffer_info->presentationTimeUs, AV_TIME_BASE_Q, is->video_st->time_base);
     if (frame->pts < 0)
         frame->pts = AV_NOPTS_VALUE;
@@ -534,50 +522,15 @@ static int feed_input_buffer2(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs,
             size_data = av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA, &size_data_size);
             // minimum avcC(sps,pps) = 7
             if (size_data && size_data_size >= 7) {
-                int             got_picture = 0;
-                AVFrame        *frame      = av_frame_alloc();
-                AVDictionary   *codec_opts = NULL;
-                const AVCodec  *codec      = opaque->decoder->avctx->codec;
-                AVCodecContext *new_avctx  = avcodec_alloc_context3(codec);
-                int change_ret = 0;
-
-                if (!new_avctx)
-                    return AVERROR(ENOMEM);
-
-                avcodec_parameters_to_context(new_avctx, opaque->codecpar);
-                av_freep(&new_avctx->extradata);
-                new_avctx->extradata = av_mallocz(size_data_size + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!new_avctx->extradata) {
-                    avcodec_free_context(&new_avctx);
-                    return AVERROR(ENOMEM);
-                }
-                memcpy(new_avctx->extradata, size_data, size_data_size);
-                new_avctx->extradata_size = size_data_size;
-
-                av_dict_set(&codec_opts, "threads", "1", 0);
-                change_ret = avcodec_open2(new_avctx, codec, &codec_opts);
-                av_dict_free(&codec_opts);
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
+                int change_ret = ijk_probe_avc_resolution(opaque->codecpar, opaque->decoder->avctx->codec,
+                                                          avpkt, size_data, size_data_size);
+                if (change_ret < 0)
                     return change_ret;
+                if (change_ret > 0) {
+                    ALOGI("amc: AVC size changed: %dx%d", opaque->codecpar->width, opaque->codecpar->height);
+                    opaque->aformat_need_recreate = true;
+                    ffpipeline_set_surface_need_reconfigure_l(pipeline, true);
                 }
-
-                change_ret = avcodec_decode_video2(new_avctx, frame, &got_picture, avpkt);
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
-                    return change_ret;
-                } else {
-                    if (opaque->codecpar->width  != new_avctx->width &&
-                        opaque->codecpar->height != new_avctx->height) {
-                        ALOGW("AV_PKT_DATA_NEW_EXTRADATA: %d x %d\n", new_avctx->width, new_avctx->height);
-                        avcodec_parameters_from_context(opaque->codecpar, new_avctx);
-                        opaque->aformat_need_recreate = true;
-                        ffpipeline_set_surface_need_reconfigure_l(pipeline, true);
-                    }
-                }
-
-                av_frame_unref(frame);
-                avcodec_free_context(&new_avctx);
             }
         }
 
@@ -792,49 +745,15 @@ static int feed_input_buffer(JNIEnv *env, IJKFF_Pipenode *node, int64_t timeUs, 
             size_data = av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA, &size_data_size);
             // minimum avcC(sps,pps) = 7
             if (size_data && size_data_size >= 7) {
-                int             got_picture = 0;
-                AVFrame        *frame      = av_frame_alloc();
-                AVDictionary   *codec_opts = NULL;
-                const AVCodec  *codec      = opaque->decoder->avctx->codec;
-                AVCodecContext *new_avctx  = avcodec_alloc_context3(codec);
-                int change_ret = 0;
-                if (!new_avctx)
-                    return AVERROR(ENOMEM);
-
-                avcodec_parameters_to_context(new_avctx, opaque->codecpar);
-                av_freep(&new_avctx->extradata);
-                new_avctx->extradata = av_mallocz(size_data_size + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!new_avctx->extradata) {
-                    avcodec_free_context(&new_avctx);
-                    return AVERROR(ENOMEM);
-                }
-                memcpy(new_avctx->extradata, size_data, size_data_size);
-                new_avctx->extradata_size = size_data_size;
-
-                av_dict_set(&codec_opts, "threads", "1", 0);
-                change_ret = avcodec_open2(new_avctx, codec, &codec_opts);
-                av_dict_free(&codec_opts);
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
+                int change_ret = ijk_probe_avc_resolution(opaque->codecpar, opaque->decoder->avctx->codec,
+                                                          avpkt, size_data, size_data_size);
+                if (change_ret < 0)
                     return change_ret;
+                if (change_ret > 0) {
+                    ALOGI("amc: AVC size changed: %dx%d", opaque->codecpar->width, opaque->codecpar->height);
+                    opaque->aformat_need_recreate = true;
+                    ffpipeline_set_surface_need_reconfigure_l(pipeline, true);
                 }
-
-                change_ret = avcodec_decode_video2(new_avctx, frame, &got_picture, avpkt);
-                if (change_ret < 0) {
-                    avcodec_free_context(&new_avctx);
-                    return change_ret;
-                } else {
-                    if (opaque->codecpar->width  != new_avctx->width &&
-                        opaque->codecpar->height != new_avctx->height) {
-                        ALOGW("AV_PKT_DATA_NEW_EXTRADATA: %d x %d\n", new_avctx->width, new_avctx->height);
-                        avcodec_parameters_from_context(opaque->codecpar, new_avctx);
-                        opaque->aformat_need_recreate = true;
-                        ffpipeline_set_surface_need_reconfigure_l(pipeline, true);
-                    }
-                }
-
-                av_frame_unref(frame);
-                avcodec_free_context(&new_avctx);
             }
         }
 

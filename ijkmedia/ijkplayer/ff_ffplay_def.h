@@ -29,6 +29,9 @@
  */
 
 #include "config.h"
+#ifdef __ANDROID__
+#include "../ijksoundtouch/ijksoundtouch_wrap.h"
+#endif
 #include <inttypes.h>
 #include <math.h>
 #include <limits.h>
@@ -338,6 +341,9 @@ typedef struct VideoState {
 
     int av_sync_type;
     void *handle;
+#ifdef __ANDROID__
+    IJKSoundTouchEpoch soundtouch_epoch;
+#endif
     double audio_clock;
     int audio_clock_serial;
     double audio_diff_cum; /* used for AV difference average computation */
@@ -390,6 +396,8 @@ typedef struct VideoState {
     PacketQueue subtitleq;
 
     double frame_timer;
+    double pause_started_at; /* monotonic, transitions under play_mutex */
+    int pause_video_serial;
     double frame_last_returned_time;
     double frame_last_filter_delay;
     int video_stream;
